@@ -185,8 +185,8 @@ Policy is **deny-all by default**: with no `allowed_paths`, every write is rejec
 ```yaml
 set_policy:
   allowed_paths:
-    - "/p1:interfaces/p1:interface[*]/p1:description"
-    - "/p1:interfaces/p1:interface[*]/p1:enabled"
+    - "*interfaces*interface*description"
+    - "*interfaces*interface*enabled"
   forbidden_paths:
     - "*/admin-state"
   value_constraints:
@@ -197,10 +197,12 @@ set_policy:
 
 Evaluation rules (`SetPolicy.check`):
 
-- Patterns are shell-style globs (`fnmatch`).
-- **Forbidden wins**: if *any* canonical form of the path matches a `forbidden_paths` pattern, it is denied.
-- **Allow requires all forms**: the write is allowed only if *every* equivalent form (raw, predicate-stripped, alias-resolved) matches at least one `allowed_paths` pattern — a fail-closed design that prevents bypass via alternate path canonicalizations.
-- **Value constraints**: optional numeric `min`/`max` bounds keyed by a glob pattern; the first matching constraint applies.
+- Patterns are shell-style globs (`fnmatch`) with gNMI predicate brackets (`[key=val]` and `[*]`) matched literally while preserving character classes like `[0-9]` outside predicates.
+- **Forbidden wins**: if *any* resolved form of the path (raw, predicate-stripped, alias-resolved, or canonical NETCONF path) matches a `forbidden_paths` pattern, it is denied.
+- **Allow requires all forms**: the write is allowed only if *every* resolved form matches at least one `allowed_paths` pattern — a fail-closed design that prevents bypass via alternate path canonicalizations.
+- **Operations default to merge/update only**: `delete` and `replace` are denied unless explicitly listed for the path in `allowed_operations` (overlapping rules combine their allowed operations); unknown operations are always rejected and cannot be enabled.
+- **Key shape & traversal checks**: every keyed list segment must carry exactly the catalog's `required_keys` with concrete non-wildcard values; `.` / `..` traversal segments and malformed brackets/predicates are denied.
+- **Value constraints**: optional finite numeric `min`/`max` bounds validated at load time and keyed by a glob pattern; constrained leaves accept only plain ASCII decimals compared exactly via `Decimal`, and *every* matching constraint is enforced (fail-closed on non-numeric or non-finite values).
 
 !!! warning "Writing to production gear"
     Even with a policy in place, treat enabling Set on live optical equipment as a privileged operation:

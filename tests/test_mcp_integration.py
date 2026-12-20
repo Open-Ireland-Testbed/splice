@@ -613,7 +613,7 @@ class TestValueConstraintsIntegration:
 
         # Value too high — should be blocked by policy
         r = _call_tool(server, "set_config", device_id="vc-test",
-                       path="/interfaces/interface/optical-power/target-output-power",
+                       path="/interfaces/interface[name=eth0]/optical-power/target-output-power",
                        value="10.0")
         assert r["error"] is True
         assert r["error_code"] == "SET_POLICY_DENIED"
@@ -632,7 +632,7 @@ class TestValueConstraintsIntegration:
         # Value in range — policy check should pass (use dry_run to verify
         # policy alone, since actual set requires exact catalog paths)
         r = _call_tool(server, "set_config", device_id="vc-ok",
-                       path="/interfaces/interface/optical-power/target-output-power",
+                       path="/interfaces/interface[name=eth0]/optical-power/target-output-power",
                        value="2.0", dry_run=True)
         assert r.get("error") is not True
         assert r["dry_run"] is True

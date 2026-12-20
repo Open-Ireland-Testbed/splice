@@ -50,6 +50,7 @@ def _make_mock_device(connected=True, catalog_paths=None, catalog_map=None):
         "/x/y": {"type": "boolean", "config": True},
     }
     dev._catalog.alias_map = {}
+    dev._catalog.list_keys = {}
     dev.close.return_value = None
     return dev
 
@@ -410,6 +411,63 @@ class TestListCapabilities:
         assert result["readable_count"] == 2
         assert result["writable_count"] == 1  # only /a/c
 
+    def test_includes_inherited_list_keys(self):
+        server = create_mcp_server()
+        dev = _make_mock_device(catalog_map={
+            "/p1:interfaces/p1:interface/p1:config/p1:enabled": {
+                "data_type": "boolean",
+                "config": True,
+            },
+        })
+        dev._catalog.list_keys = {
+            "/p1:interfaces/p1:interface": ["name"],
+        }
+        _inject_session(server, "dev1", dev)
+
+        result = _call_tool(server, "list_capabilities", device_id="dev1")
+
+        assert result["writable"][0]["required_keys"] == [{
+            "list_path": "/p1:interfaces/p1:interface",
+            "keys": ["name"],
+        }]
+
+
+class TestSearchPaths:
+    def test_includes_inherited_list_keys(self):
+        from splice.api._catalog import InMemoryCatalog
+
+        server = create_mcp_server()
+        dev = _make_mock_device()
+        dev._catalog = InMemoryCatalog(
+            catalog_map={
+                "/p1:components/p1:component/p2:optical-channel/"
+                "p2:config/p2:target-output-power": {
+                    "keyword": "leaf",
+                    "config": True,
+                    "data_type": "decimal64",
+                    "description": "Target output optical power",
+                    "module": "openconfig-terminal-device",
+                },
+            },
+            list_keys={
+                "/p1:components/p1:component": ["name"],
+            },
+        )
+        _inject_session(server, "dev1", dev)
+
+        result = _call_tool(
+            server,
+            "search_paths",
+            device_id="dev1",
+            query="target output optical power",
+            top_k=1,
+        )
+
+        assert result["results"][0]["required_keys"] == [{
+            "list_path": "/p1:components/p1:component",
+            "keys": ["name"],
+        }]
+
 
 # ---------------------------------------------------------------------------
 # Rate limiting
@@ -552,6 +610,31 @@ class TestSetPolicy:
         assert p.check("/power", 50) is None
         assert p.check("/power", -1) is not None
         assert p.check("/power", 101) is not None
+
+    def test_literal_keyed_path_pattern(self):
+        path = "/interfaces/interface[name=eth0]/config/enabled"
+        p = SetPolicy(allowed_paths=[path])
+        assert p.check(path) is None
+
+    @pytest.mark.parametrize("value", ["abc", "NaN", "inf", "-inf"])
+    def test_numeric_constraints_fail_closed(self, value):
+        p = SetPolicy(
+            allowed_paths=["*"],
+            value_constraints={"*/target-gain": {"max": 35}},
+        )
+        denial = p.check("/amplifier/target-gain", value)
+        assert denial is not None
+
+    def test_all_matching_constraints_are_enforced(self):
+        p = SetPolicy(
+            allowed_paths=["*"],
+            value_constraints={
+                "*/target-gain": {"max": 100},
+                "*gain": {"max": 35},
+            },
+        )
+        denial = p.check("/amplifier/target-gain", 99)
+        assert denial is not None and "35" in denial
 
     def test_from_dict(self):
         d = {

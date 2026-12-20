@@ -45,12 +45,12 @@ The server registers **11 tools**. Every agent workflow starts with `connect_dev
 | `get_telemetry` | Read current values for a path or glob via a direct NETCONF get. | `device_id`, `path` |
 | `set_config` | Push a config value via NETCONF edit-config. Subject to the set policy. | `device_id`, `path`, `value`, `operation` (`merge`), `dry_run` (`False`) |
 | `find_paths` | Glob-match the catalog and return canonical paths. | `device_id`, `pattern` |
-| `search_paths` | Natural-language search over the catalog (hybrid BM25 + embeddings). | `device_id`, `query`, `top_k` (10) |
+| `search_paths` | Natural-language search over the catalog (hybrid BM25 + embeddings); each hit includes `required_keys`. | `device_id`, `query`, `top_k` (10) |
 | `subscribe_once` | One-shot read of all values under a path prefix (gNMI Subscribe ONCE equivalent). | `device_id`, `path` |
 | `list_devices` | List all connected sessions with status, idle/uptime, catalog size. | — |
 | `device_health` | Connection state, circuit-breaker status, and timing for one device. | `device_id` |
 | `doctor` | Diagnostic checks (connection, circuit breaker, catalog, cache) plus stats. | `device_id` |
-| `list_capabilities` | Readable vs. writable catalog paths, optionally filtered. | `device_id`, `pattern` (`*`) |
+| `list_capabilities` | Readable vs. writable catalog paths (including inherited `required_keys`), optionally filtered. | `device_id`, `pattern` (`*`) |
 
 ### connect_device
 
@@ -89,13 +89,16 @@ The MCP surface is designed to be handed to an autonomous agent, so writes and r
 
 `set_config` is governed by a `SetPolicy`. **With no `--policy` file, the policy is deny-all** — every write is rejected with `SET_POLICY_DENIED` and the message `no paths are allowed (default deny-all policy)`. To permit writes you must explicitly allow paths.
 
-A policy YAML supports three keys:
+A policy YAML supports four keys:
 
 | Key | Meaning |
 |-----|---------|
-| `allowed_paths` | Glob patterns (`fnmatch`) a path must match to be writable. Empty ⇒ deny all. |
+| `allowed_paths` | Glob patterns (`fnmatch`; gNMI predicate brackets `[key=val]` and `[*]` are matched literally while character classes like `[0-9]` still work outside predicates). Must match every resolved form of the path (keyed and predicate-stripped). Empty ⇒ deny all. |
 | `forbidden_paths` | Glob patterns that are always denied — **forbidden overrides allowed**. |
-| `value_constraints` | Per-path-pattern numeric bounds (`min` / `max`) checked against the value. |
+| `allowed_operations` | Optional per-path-pattern list of permitted operations (`update`/`merge`, `replace`, `delete`). Paths matched by no entry allow only `update`/`merge`; overlapping rules combine their allowed operations; `delete` and `replace` are denied by default, and unknown operations are always rejected. |
+| `value_constraints` | Per-path-pattern finite numeric bounds (`min` / `max`, validated at load time) enforced strictly using plain ASCII decimal values (`Decimal`, no NaN/inf/exponents/units); every matching constraint is enforced. |
+
+In addition, `set_config` resolves the effective canonical NETCONF path and validates its concrete shape against the device catalog: traversal segments (`.` / `..`), malformed brackets, wildcards, missing keys, extra keys, and duplicate keys are rejected with `SET_POLICY_DENIED` before reaching `Device.set`.
 
 The file may put these under a top-level `set_policy:` block, or at the document root.
 
@@ -103,13 +106,13 @@ The file may put these under a top-level `set_policy:` block, or at the document
     ```yaml
     set_policy:
       allowed_paths:
-        - "/interfaces/interface[*]/config/description"
-        - "/components/component[*]/*/config/target-output-power"
+        - "*interfaces*interface*config*description"
+        - "*components*component*optical-channel*config*target-output-power"
       forbidden_paths:
         - "*/admin-state"          # never let the agent shut a port
         - "*/reset"
       value_constraints:
-        "/components/component[*]/*/config/target-output-power":
+        "*components*component*optical-channel*config*target-output-power":
           min: -20.0
           max: 3.0
     ```
