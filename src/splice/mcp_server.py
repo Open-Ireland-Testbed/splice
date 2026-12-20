@@ -31,15 +31,38 @@ import datetime
 import fnmatch
 import json
 import logging
+import math
+import re
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 import yaml
 
 log = logging.getLogger(__name__)
+
+
+class _DecimalSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that keeps unquoted floating-point scalars exact."""
+
+
+def _construct_yaml_decimal(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> Any:
+    raw = loader.construct_scalar(node)
+    try:
+        return Decimal(raw)
+    except InvalidOperation:
+        return loader.construct_yaml_float(node)
+
+
+_DecimalSafeLoader.add_constructor(
+    "tag:yaml.org,2002:float",
+    _construct_yaml_decimal,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -56,8 +79,201 @@ class SetPolicy:
     allowed_paths: List[str] = field(default_factory=list)
     forbidden_paths: List[str] = field(default_factory=list)
     value_constraints: Dict[str, Dict] = field(default_factory=dict)
+    # path glob -> operations the rule allows ("update"/"merge", "replace",
+    # "delete"). A path matched by no entry allows only ``update`` (== merge).
+    allowed_operations: Dict[str, List[str]] = field(default_factory=dict)
 
-    def check(self, path: str, value: Any = None) -> Optional[str]:
+    # Finite ASCII decimal: no sign other than '-', whitespace, underscores,
+    # exponents, hex, or non-ASCII digits.
+    _DECIMAL_RE = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+    _OP_ALIASES = {"update": "merge", "merge": "merge", "replace": "replace", "delete": "delete"}
+    _PREDICATE_BRACKET_RE = re.compile(r"\[([^\[\]]*=[^\[\]]*|\*)\]")
+
+    @staticmethod
+    def _parse_bound(raw: Any, label: str, pattern: str) -> Decimal:
+        """Parse and validate a finite numeric bound for a value constraint."""
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
+            raise ValueError(
+                f"invalid {label} bound {raw!r} for constraint {pattern!r}: must be a finite number"
+            )
+        try:
+            bound = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ValueError(
+                f"invalid {label} bound {raw!r} for constraint {pattern!r}: not a valid decimal"
+            ) from exc
+        if not bound.is_finite():
+            raise ValueError(
+                f"invalid {label} bound {raw!r} for constraint {pattern!r}: must be finite"
+            )
+        return bound
+
+    def __post_init__(self) -> None:
+        self._parsed_bounds: Dict[str, Dict[str, Decimal]] = {}
+        for pattern, constraint in self.value_constraints.items():
+            if not isinstance(constraint, Mapping):
+                raise ValueError(
+                    f"invalid value_constraints entry for {pattern!r}: expected mapping"
+                )
+            bounds: Dict[str, Decimal] = {}
+            if "min" in constraint:
+                bounds["min"] = self._parse_bound(constraint["min"], "min", pattern)
+            if "max" in constraint:
+                bounds["max"] = self._parse_bound(constraint["max"], "max", pattern)
+            if "min" in bounds and "max" in bounds and bounds["min"] > bounds["max"]:
+                raise ValueError(
+                    f"invalid bounds for {pattern!r}: min {bounds['min']} > max {bounds['max']}"
+                )
+            self._parsed_bounds[pattern] = bounds
+
+        for pattern, ops in self.allowed_operations.items():
+            if isinstance(ops, (str, bytes, Mapping)) or not hasattr(ops, "__iter__"):
+                raise ValueError(
+                    f"invalid allowed_operations entry for {pattern!r}: expected sequence of operations"
+                )
+            for op in ops:
+                if self.normalize_operation(op) is None:
+                    raise ValueError(
+                        f"unknown operation {op!r} in allowed_operations for {pattern!r}"
+                    )
+
+    @classmethod
+    def normalize_operation(cls, operation: Any) -> Optional[str]:
+        """Map an operation name or alias to its canonical Device.set verb."""
+        if not isinstance(operation, str):
+            return None
+        return cls._OP_ALIASES.get(operation.strip().lower())
+
+    @classmethod
+    def _matches(cls, path: str, pattern: str) -> bool:
+        """Match a path glob while treating gNMI predicate brackets literally.
+
+        Predicate brackets (``[key=val]`` or ``[*]``) are escaped so ``fnmatch``
+        matches them literally, while preserving legacy ``fnmatch`` character
+        classes such as ``[0-9]`` outside predicates.
+        """
+        escaped = cls._PREDICATE_BRACKET_RE.sub(
+            lambda m: f"[[]{m.group(1)}[]]",
+            pattern,
+        )
+        return fnmatch.fnmatchcase(path, escaped)
+
+    @staticmethod
+    def _split_segments(path: str) -> List[str]:
+        """Split on '/' outside predicate brackets, validating bracket balance."""
+        parts: List[str] = []
+        cur: List[str] = []
+        depth = 0
+        for ch in path:
+            if ch == "[":
+                if depth > 0:
+                    raise ValueError(f"nested '[' inside key predicate in path: {path}")
+                depth += 1
+            elif ch == "]":
+                if depth == 0:
+                    raise ValueError(f"unmatched ']' in path: {path}")
+                depth -= 1
+            if ch == "/" and depth == 0:
+                parts.append("".join(cur))
+                cur = []
+                continue
+            cur.append(ch)
+        if depth != 0:
+            raise ValueError(f"unclosed '[' in path: {path}")
+        parts.append("".join(cur))
+        return [p for p in parts if p != ""]
+
+    @staticmethod
+    def _bare(name: str) -> str:
+        return name.split(":", 1)[-1]
+
+    def check_structure(
+        self, path: str, required_keys: Optional[List[Dict[str, Any]]] = None
+    ) -> Optional[str]:
+        """Reject traversal segments, malformed brackets, and invalid key shapes.
+
+        ``required_keys`` is the catalog's list-key requirement for the path
+        (``[{"list_path": ..., "keys": [...]}]``). When given, every keyed list
+        must carry exactly its required keys with concrete values, and no
+        other segment may carry a predicate. Wildcard values are denied.
+        """
+        try:
+            segments = self._split_segments(path)
+        except ValueError as exc:
+            return str(exc)
+        required: Dict[str, set] = {}
+        if required_keys is not None:
+            for item in required_keys:
+                chain = "/" + "/".join(
+                    self._bare(p) for p in self._split_segments(item["list_path"])
+                )
+                required.setdefault(chain, set()).update(self._bare(k) for k in item["keys"])
+        names: List[str] = []
+        for seg in segments:
+            head = seg.split("[", 1)[0]
+            rest = seg[len(head):]
+            if rest and not re.fullmatch(r"(?:\[[^\]]*\])*", rest):
+                return f"malformed predicate syntax in segment {seg!r} of path: {path}"
+            name = self._bare(head)
+            if name in (".", ".."):
+                return f"path contains traversal segment {name!r}: {path}"
+            names.append(name)
+            found: Dict[str, str] = {}
+            for block in re.findall(r"\[([^\]]*)\]", rest):
+                for pair in block.split(","):
+                    if "=" not in pair:
+                        return f"malformed key predicate {pair!r} in path: {path}"
+                    k, v = pair.split("=", 1)
+                    k = self._bare(k.strip())
+                    if not k:
+                        return f"empty key name in predicate {pair!r} in path: {path}"
+                    if k in found:
+                        return f"duplicate key {k!r} in path: {path}"
+                    found[k] = v
+            if required_keys is None:
+                chain_keys = None
+            else:
+                chain_keys = required.get("/" + "/".join(names), set())
+            if chain_keys is not None and set(found) != chain_keys:
+                return (
+                    f"key mismatch at /{'/'.join(names)}: path has {sorted(found)}, "
+                    f"catalog requires {sorted(chain_keys)}"
+                )
+            for k, v in found.items():
+                decoded = unquote(v.strip())
+                if decoded == "" or "*" in decoded:
+                    return f"key {k!r} must have a concrete value (got {v!r})"
+                if any(part in (".", "..") for part in decoded.split("/")):
+                    return f"key {k!r} contains traversal segment: {v!r}"
+        return None
+
+    def check_operation(self, candidates: List[str], operation: str) -> Optional[str]:
+        op = self.normalize_operation(operation)
+        if op is None:
+            return f"unknown operation {operation!r}"
+        allowed = set()
+        matched = False
+        for pattern, ops in self.allowed_operations.items():
+            if any(self._matches(c, pattern) for c in candidates):
+                matched = True
+                for o in ops:
+                    norm = self.normalize_operation(o)
+                    if norm is not None:
+                        allowed.add(norm)
+        if not matched:
+            allowed = {"merge"}
+        if op not in allowed:
+            return f"operation {operation!r} is not allowed for this path (allowed: {sorted(allowed)})"
+        return None
+
+    def check(
+        self,
+        path: str,
+        value: Any = None,
+        operation: str = "merge",
+        required_keys: Optional[List[Dict[str, Any]]] = None,
+        raw_path: Optional[str] = None,
+    ) -> Optional[str]:
         """Return None if allowed, or an error message if denied.
 
         ``path`` may be a single string or several equivalent forms the write
@@ -72,7 +288,7 @@ class SetPolicy:
         # Check forbidden first (overrides allows)
         for cand in candidates:
             for pattern in self.forbidden_paths:
-                if fnmatch.fnmatch(cand, pattern):
+                if self._matches(cand, pattern):
                     return f"path matches forbidden pattern: {pattern}"
 
         # Check allowed
@@ -80,30 +296,62 @@ class SetPolicy:
             return "no paths are allowed (default deny-all policy)"
 
         for cand in candidates:
-            if not any(fnmatch.fnmatch(cand, pat) for pat in self.allowed_paths):
+            if not any(self._matches(cand, pat) for pat in self.allowed_paths):
                 return f"path not in allowed list: {cand}"
+
+        # Operation allow-list (default: update/merge only), then path shape.
+        denial = self.check_operation(candidates, operation)
+        if denial is not None:
+            return denial
+        denial = self.check_structure(
+            raw_path if raw_path is not None else candidates[0], required_keys
+        )
+        if denial is not None:
+            return denial
 
         # Check value constraints (supports glob patterns in keys). A
         # constraint applies if it matches ANY candidate form.
         if value is not None:
             for constraint_pattern, constraint in self.value_constraints.items():
-                if not any(fnmatch.fnmatch(c, constraint_pattern) for c in candidates):
+                if not any(self._matches(c, constraint_pattern) for c in candidates):
                     continue
+                bounds = self._parsed_bounds.get(constraint_pattern)
+                if bounds is None:
+                    bounds = {}
+                    if "min" in constraint:
+                        bounds["min"] = self._parse_bound(constraint["min"], "min", constraint_pattern)
+                    if "max" in constraint:
+                        bounds["max"] = self._parse_bound(constraint["max"], "max", constraint_pattern)
                 try:
-                    numeric = float(value)
-                    if "min" in constraint and numeric < constraint["min"]:
+                    # MCP delivers strings; Python callers may pass int/float/Decimal.
+                    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+                        text = str(value)
+                    else:
+                        text = value
+                    if not isinstance(text, str) or not self._DECIMAL_RE.fullmatch(text):
+                        raise ValueError("not a plain ASCII decimal")
+                    # Exact decimal comparison: no float rounding at the bound.
+                    numeric = Decimal(text)
+                    if not numeric.is_finite():
                         return (
-                            f"value {value} below minimum {constraint['min']} "
+                            f"value {value} is not a finite number required by "
+                            f"{constraint_pattern}"
+                        )
+                    if "min" in bounds and numeric < bounds["min"]:
+                        return (
+                            f"value {value} below minimum {bounds['min']} "
                             f"for {constraint_pattern}"
                         )
-                    if "max" in constraint and numeric > constraint["max"]:
+                    if "max" in bounds and numeric > bounds["max"]:
                         return (
-                            f"value {value} above maximum {constraint['max']} "
+                            f"value {value} above maximum {bounds['max']} "
                             f"for {constraint_pattern}"
                         )
-                except (TypeError, ValueError):
-                    pass  # non-numeric value, skip numeric constraints
-                break  # first matching constraint wins
+                except (TypeError, ValueError, InvalidOperation):
+                    return (
+                        f"value {value!r} is not numeric as required by "
+                        f"{constraint_pattern}"
+                    )
 
         return None
 
@@ -113,12 +361,13 @@ class SetPolicy:
             allowed_paths=data.get("allowed_paths", []),
             forbidden_paths=data.get("forbidden_paths", []),
             value_constraints=data.get("value_constraints", {}),
+            allowed_operations=data.get("allowed_operations", {}),
         )
 
     @classmethod
     def from_yaml(cls, path: str) -> SetPolicy:
         with open(path) as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.load(f, Loader=_DecimalSafeLoader) or {}
         return cls.from_dict(data.get("set_policy", data))
 
 
@@ -504,6 +753,21 @@ def create_mcp_server(
         if wait is not None:
             raise _ToolError("RATE_LIMITED", "rate limit exceeded", retry_after=wait)
 
+    def _required_keys(device: Any, path: str) -> List[Dict[str, Any]]:
+        """Return list keys inherited from every ancestor of *path*."""
+        from splice.expander import strip_predicates
+        from splice.pathing import is_path_prefix, normalize_path
+
+        normalized_path = normalize_path(strip_predicates(path))
+        required = []
+        for list_path, keys in device._catalog.list_keys.items():
+            if not keys:
+                continue
+            if is_path_prefix(normalized_path, normalize_path(list_path)):
+                required.append({"list_path": list_path, "keys": list(keys)})
+        required.sort(key=lambda item: item["list_path"].count("/"))
+        return required
+
     # -- Tools --
 
     @mcp.tool(
@@ -697,31 +961,89 @@ def create_mcp_server(
             audit.log_call("set_config", params, result, (time.monotonic() - t0) * 1000)
             return result
 
-        # Evaluate the policy against EVERY form the write could resolve to —
-        # the device.set apply path uses the raw path while the executor does
-        # its own alias resolution, so checking a single canonicalization would
-        # let a crafted path form slip past forbidden/allowed rules.
+        # 1) Validate raw path syntax/traversal/brackets FIRST so malformed
+        # predicates always fail closed with SET_POLICY_DENIED + audit entry
+        # before any path parser or alias resolver runs.
+        raw_syntax_denial = policy.check_structure(path, required_keys=None)
+        if raw_syntax_denial is not None:
+            result = _make_error("SET_POLICY_DENIED", raw_syntax_denial)
+            audit.log_call("set_config", params, result, (time.monotonic() - t0) * 1000)
+            return result
+
+        # 2) Mirror the exact path normalization and canonical resolution used
+        # by NetconfSetExecutor (catalog key ordering, key percent-encoding,
+        # normalized alias/catalog lookup) so policy sees the exact write target.
         from splice.expander import strip_predicates
-        alias_map = session.device._catalog.alias_map
+        from splice.gnmi_server import _path_from_str
+        from splice.netconf.set_request import (
+            SetValidationError,
+            _path_key_order_map,
+            _path_to_str,
+            _resolve_canonical_path,
+        )
+
+        catalog = getattr(session.device, "_catalog", None)
+        raw_alias_map = getattr(catalog, "alias_map", None)
+        raw_catalog_map = getattr(catalog, "catalog_map", None)
+        raw_list_keys = getattr(catalog, "list_keys", None)
+        alias_map = raw_alias_map if isinstance(raw_alias_map, Mapping) else {}
+        catalog_map = raw_catalog_map if isinstance(raw_catalog_map, Mapping) else {}
+        list_keys_map = raw_list_keys if isinstance(raw_list_keys, Mapping) else None
+
         bare = strip_predicates(path)
         candidate_paths = {
-            path,                      # exactly what device.set receives
-            bare,                      # predicate-stripped
-            alias_map.get(bare, bare),     # alias-resolved (stripped)
-            alias_map.get(path, path),     # alias-resolved (raw)
+            path,                          # exactly what device.set receives
+            bare,                          # predicate-stripped
+            alias_map.get(bare, bare),     # direct alias-resolved (stripped)
+            alias_map.get(path, path),     # direct alias-resolved (raw)
         }
-        denial = policy.check(list(candidate_paths), value)
+        try:
+            key_order_map = _path_key_order_map(list_keys_map) if list_keys_map else {}
+            effective = _path_to_str(_path_from_str(path), key_order_map)
+            resolved = _resolve_canonical_path(effective, alias_map, catalog_map)
+        except (SetValidationError, ValueError) as exc:
+            result = _make_error("SET_POLICY_DENIED", str(exc))
+            audit.log_call("set_config", params, result, (time.monotonic() - t0) * 1000)
+            return result
+        candidate_paths.add(effective)
+        candidate_paths.add(strip_predicates(effective))
+        candidate_paths.add(resolved)
+        candidate_paths.add(strip_predicates(resolved))
+
+        if list_keys_map is not None:
+            try:
+                required: Optional[List[Dict[str, Any]]] = _required_keys(session.device, resolved)
+            except Exception as exc:
+                result = _make_error(
+                    "SET_POLICY_DENIED",
+                    f"failed to resolve catalog required keys: {exc}",
+                )
+                audit.log_call("set_config", params, result, (time.monotonic() - t0) * 1000)
+                return result
+        else:
+            required = []
+
+        # Compare catalog required keys against the resolved canonical path
+        # segments (raw syntax was already validated above), so valid aliases
+        # that rewrite a list segment name are not falsely rejected.
+        denial = policy.check(
+            list(candidate_paths), value,
+            operation=operation, required_keys=required, raw_path=resolved,
+        )
         if denial is not None:
             result = _make_error("SET_POLICY_DENIED", denial)
             audit.log_call("set_config", params, result, (time.monotonic() - t0) * 1000)
             return result
+
+        normalized_op = policy.normalize_operation(operation)
+        assert normalized_op is not None  # already validated by policy.check
 
         if dry_run:
             result = {
                 "device_id": device_id,
                 "path": path,
                 "value": value,
-                "operation": operation,
+                "operation": normalized_op,
                 "dry_run": True,
                 "policy_check": "passed",
             }
@@ -729,7 +1051,7 @@ def create_mcp_server(
             return result
 
         try:
-            result = session.device.set(path, value, operation=operation)
+            result = session.device.set(path, value, operation=normalized_op)
         except Exception as exc:
             code = _classify_exception(exc)
             result = _make_error(code, str(exc))
@@ -848,7 +1170,11 @@ def create_mcp_server(
         for path, entry in catalog_map.items():
             if pattern != "*" and not fnmatch.fnmatch(path, pattern):
                 continue
-            info = {"path": path, "data_type": entry.get("data_type", "")}
+            info = {
+                "path": path,
+                "data_type": entry.get("data_type", ""),
+                "required_keys": _required_keys(dev, path),
+            }
             readable.append(info)
             if entry.get("config", False):
                 writable.append(info)
@@ -918,6 +1244,7 @@ def create_mcp_server(
                     "data_type": entry.data_type,
                     "config": entry.config,
                     "description": entry.description,
+                    "required_keys": _required_keys(session.device, entry.path),
                 })
 
         except Exception as exc:
