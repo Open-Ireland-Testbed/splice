@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splice-gnmi"
-version = "0.1.1"
+version = "0.1.2"
 description = "Splice — a vendor-agnostic gNMI server that bridges NETCONF devices to gNMI clients"
 readme = "README.md"
 # Dual-licensed: GNU AGPL v3.0-or-later (see LICENSE) OR a commercial licence
