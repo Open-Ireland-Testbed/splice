@@ -30,6 +30,33 @@ hardware campaign on Lumentum ROADMs through Splice.
   them (seen on Lumentum). Filters now select the key leaves.
 - The MCP server now falls back to the `mcp` 2.x import path for `FastMCP`.
 
+## [0.1.2] - 2026-12-20
+
+MCP `SetPolicy` hardening for safe agentic configuration writes.
+
+### Added
+- Per-path operation allow-list (`allowed_operations`) in `SetPolicy`; defaults to
+  `update`/`merge` only and denies `delete`, `replace`, and unknown operations unless
+  explicitly permitted.
+- Strict canonical path and list-key validation in `SetPolicy`, matching
+  `NetconfSetExecutor` resolution and denying `./..` traversal, wildcard or malformed
+  keys, and missing or extra list keys.
+- Inherited `required_keys` metadata on `list_capabilities` and `search_paths` results so
+  agents can see every required list key along a path.
+- Strict load-time validation for `SetPolicy` YAML rules (`NaN`/`Inf`, booleans, inverted
+  ranges, unknown operations, and exact unquoted decimal bounds).
+
+### Fixed
+- Numeric `value_constraints` previously skipped non-numeric strings instead of denying
+  them; constrained leaves now fail closed and accept only plain ASCII decimal numbers
+  compared with exact `Decimal` arithmetic.
+- Literal keyed gNMI path patterns (`[key=val]`, `[*]`) in policy globs were treated as
+  `fnmatch` character classes; predicates are now escaped while preserving legacy
+  character classes outside predicates.
+- Normalized operation names (`update` to `merge`) are now forwarded consistently to
+  `Device.set` and `dry_run` responses, and invalid paths fail closed with
+  `SET_POLICY_DENIED` and an audit log entry.
+
 ## [0.1.1] - 2026-10-21
 
 First release on PyPI: `pip install splice-gnmi`.
@@ -72,6 +99,7 @@ First public release.
 ### Tested on
 - Lumentum ROADM, Adtran Teraflex and Juniper ILA, on the Open Ireland testbed.
 
-[Unreleased]: https://github.com/Open-Ireland-Testbed/splice/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Open-Ireland-Testbed/splice/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Open-Ireland-Testbed/splice/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Open-Ireland-Testbed/splice/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Open-Ireland-Testbed/splice/releases/tag/v0.1.0
